@@ -1,37 +1,40 @@
-import base64
+import os
 import re
-from pathlib import Path
-from enpoints import POST_PRE_LOGIN
-from src.solve_cap import solve_captcha
-ROOT_DIR = Path(__file__).resolve().parent.parent
+import base64
+import logging
 
+from pathlib import Path
+
+from enpoints import POST_PRE_LOGIN
+
+logger = logging.getLogger(__name__)
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
 CAPTCHA_FOLDER = ROOT_DIR / "captcha"
 captcha_dir = CAPTCHA_FOLDER / "captcha.png"
 
+IMG_PATTERN = re.compile(r'<img[^>]*src="data:image/[^;]+;base64,([^"]+)"', re.DOTALL)
+MAX_RELOADS = 5
 
 async def get_captcha(html_src, client):
-
-    CAPTCHA_FOLDER.mkdir(parents=True, exist_ok=True)
-
+    from src.solve_cap import solve_captcha
     curr_html = html_src
-    img_pattern = r'<img[^>]*src="data:image/[^;]+;base64,([^"]+)"'
+    match = IMG_PATTERN.search(curr_html)
 
-    match = re.search(img_pattern, curr_html, re.DOTALL)
-    if match is None:
-        while True:
-            print("Image not found, reloading...")
-            new_response = await client.get(POST_PRE_LOGIN)
-            curr_html = new_response.text
+    reloads = 0
+    while match is None:
+        if reloads >= MAX_RELOADS:
+            raise ValueError("Captcha image not found on the page")
+        reloads += 1
+        logger.info("Captcha image not found, reloading (%d/%d)", reloads, MAX_RELOADS)
+        curr_html = (await client.get(POST_PRE_LOGIN)).text
+        match = IMG_PATTERN.search(curr_html)
 
-            match = re.search(img_pattern, curr_html, re.DOTALL)
-            if match:
-                print("Image found successfully!")
-                break
+    b64 = match.group(1)
+    text = solve_captcha(b64)
 
-    text=solve_captcha(match.group(1))
+    if os.getenv("VTOP_DEBUG") == "1":
+        CAPTCHA_FOLDER.mkdir(parents=True, exist_ok=True)
+        captcha_dir.write_bytes(base64.b64decode(b64))
 
-    decoded = base64.b64decode(match.group(1))
-    with open(captcha_dir, "wb") as f:
-        f.write(decoded)
-
-    return client, curr_html,text
+    return client, curr_html, text
