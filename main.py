@@ -88,7 +88,13 @@ class VtopClient:
             else:
                 logger.info("/vtop/prelogin/setup success: %s", prelog.status_code)
 
-            _, html_src, text = await get_captcha(prelog.text, client)
+            try:
+                _, html_src, text = await get_captcha(prelog.text, client)
+            except ValueError as e:
+                
+                logger.info("Captcha not solved (attempt %d/%d): %s", attempt, MAX_CAPTCHA_ATTEMPTS, e)
+                await asyncio.sleep(1)
+                continue
             logger.debug("Captcha guess: %s", text)
 
             postprelog = await get_post_prelogin(client, {
