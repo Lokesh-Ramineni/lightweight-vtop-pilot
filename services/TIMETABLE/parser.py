@@ -27,7 +27,7 @@ def fetching_timetable(html_src):
         table_rows = table_time.find_all("tr")
         trs = table.find_all("tr")
 
-        for tr in trs[2:-2]:
+        for tr in trs[1:-2]:
 
             td = tr.find_all("td")
 
