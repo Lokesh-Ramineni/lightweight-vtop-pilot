@@ -1,23 +1,18 @@
-import email
-import imaplib
 import os
 import re
 import time
-from pathlib import Path
-import time
-from dotenv import load_dotenv
-from datetime import datetime, timedelta
-
+import email
+import imaplib
 import logging
 
-# ---------------------------------------------------------
-# Load .env
-# ---------------------------------------------------------
+from email.header import decode_header, make_header
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-ENV_PATH = ROOT_DIR / "config" / ".env"
-
-load_dotenv(ENV_PATH)
+load_dotenv(ROOT_DIR / "config" / ".env")
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +21,10 @@ APP_PASSWORD = os.getenv("APP_PASSWORD")
 
 if not EMAIL:
     raise RuntimeError("EMAIL not found in .env")
-
 if not APP_PASSWORD:
     raise RuntimeError("APP_PASSWORD not found in .env")
 
-# ---------------------------------------------------------
-
 IMAP_SERVER = "imap.gmail.com"
-
 FROM_EMAIL = "noreply.sdc@vitap.ac.in"
 EXPECTED_SUBJECT = "VTOP Login OTP Needed"
 
@@ -42,11 +33,9 @@ class OTPFetcher:
 
     def __init__(self):
         try:
-            self.mail = imaplib.IMAP4_SSL(IMAP_SERVER)
+            self.mail = imaplib.IMAP4_SSL(IMAP_SERVER, timeout=30)
             self.mail.login(EMAIL, APP_PASSWORD)
-            self.mail.select("INBOX")
-
-        except imaplib.IMAP4.error as e:
+        except (imaplib.IMAP4.error, OSError) as e:
             raise RuntimeError(f"Failed to login to Gmail: {e}")
 
     def __enter__(self):
@@ -55,99 +44,74 @@ class OTPFetcher:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
-    def fetch_latest_otp(self, timeout=90, poll_interval=2):
+    def _uids(self) -> list[int]:
+        self.mail.select("INBOX", readonly=True)
+        status, data = self.mail.uid("SEARCH", None, f'(FROM "{FROM_EMAIL}")')
+        if status != "OK" or not data or not data[0]:
+            return []
+        return [int(u) for u in data[0].split()]
 
-        start = time.time()
+    def latest_uid(self) -> int:
+        uids = self._uids()
+        return max(uids) if uids else 0
 
-        while time.time() - start < timeout:
+    @classmethod
+    def snapshot(cls) -> int:
+        with cls() as fetcher:
+            return fetcher.latest_uid()
 
-            self.mail.select("INBOX")
+    def _otp_from(self, uid: int) -> str | None:
+        status, msg_data = self.mail.uid("FETCH", str(uid), "(BODY.PEEK[])")
+        if status != "OK" or not msg_data or not msg_data[0]:
+            return None
 
+        msg = email.message_from_bytes(msg_data[0][1])
+        subject = str(make_header(decode_header(msg.get("Subject", ""))))
+        if EXPECTED_SUBJECT not in subject:
+            return None
 
-            date_str = (datetime.now() - timedelta(minutes=5)).strftime("%d-%b-%Y")
-            logger.info("Current date process tracked: %s", date_str)
-            status, data =self.mail.search(None, f'(FROM "{FROM_EMAIL}" SINCE "{date_str}")')
-            #  (
-            #     self.mail.search(
-            #     None,
-            #     f'(FROM "{FROM_EMAIL}")'
-            # ))
-
-            if status != "OK":
-                time.sleep(poll_interval)
+        plain, html = [], []
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            if ctype not in ("text/plain", "text/html"):
                 continue
-
-            ids = data[0].split()
-
-            if not ids:
-                time.sleep(poll_interval)
+            payload = part.get_payload(decode=True)
+            if not payload:
                 continue
+            text = payload.decode(part.get_content_charset() or "utf-8", errors="ignore")
+            (plain if ctype == "text/plain" else html).append(text)
 
-            latest = ids[-1]
+        body = " ".join(plain)
+        if not body and html:
+            soup = BeautifulSoup(" ".join(html), "lxml")
+            for tag in soup(["style", "script"]):
+                tag.decompose()
+            body = soup.get_text(" ", strip=True)
 
-            status, msg_data = self.mail.fetch(latest, "(RFC822)")
+        match = re.search(r"your one-time password\s+(\S+)", body, re.IGNORECASE)
+        return match.group(1) if match else None
 
-            if status != "OK":
-                time.sleep(poll_interval)
-                continue
+    def fetch_latest_otp(self, after_uid: int, timeout: int = 90, poll_interval: int = 2) -> str:
+        deadline = time.monotonic() + timeout
+        checked: set[int] = set()
 
-            msg = email.message_from_bytes(msg_data[0][1])
-
-            subject = msg.get("Subject", "")
-
-            if EXPECTED_SUBJECT not in subject:
-                time.sleep(poll_interval)
-                continue
-
-            body = ""
-
-            if msg.is_multipart():
-
-                for part in msg.walk():
-
-                    if part.get_content_type() not in (
-                        "text/plain",
-                        "text/html"
-                    ):
-                        continue
-
-                    payload = part.get_payload(decode=True)
-
-                    if payload:
-                        body += payload.decode(
-                            part.get_content_charset() or "utf-8",
-                            errors="ignore"
-                        )
-
-            else:
-
-                payload = msg.get_payload(decode=True)
-
-                if payload:
-                    body = payload.decode(
-                        msg.get_content_charset() or "utf-8",
-                        errors="ignore"
-                    )
-
-            otp = re.search(r"\b(\d{6})\b", body)
-
-            if otp:
-                logger.info("OTP Found.")
-                end=time.time()
-                logger.info(f'{end-start:.2f} seconds')
-                return otp.group(1)
-
+        while time.monotonic() < deadline:
+            new = sorted(u for u in self._uids() if u > after_uid and u not in checked)
+            for uid in reversed(new):
+                otp = self._otp_from(uid)
+                if otp:
+                    logger.info("OTP found")
+                    return otp
+                checked.add(uid)
             time.sleep(poll_interval)
 
         raise TimeoutError("OTP email did not arrive.")
 
     def close(self):
-
         try:
             self.mail.close()
         except Exception:
             pass
-
         try:
             self.mail.logout()
         except Exception:
