@@ -31,33 +31,33 @@ def fetching_timetable(html_src):
 
             td = tr.find_all("td")
 
-            course_text = td[2].find_all("p")[0].get_text(strip=True)
+            course_text = td[3].find_all("div")[0].get_text(strip=True)
             course_id, course_name = map(
                 str.strip,
                 course_text.split(" - ", 1)
             )
 
             course_type = (
-                td[2]
-                .find_all("p")[1]
+                td[3]
+                .find_all("div")[1]
                 .get_text(strip=True)
                 .strip("()")
                 .strip()
             )
 
             slot = (
-                td[7]
-                .find_all("p")[0]
+                td[8]
+                .find_all("div")[0]
                 .get_text(strip=True)
                 .replace("-", "")
                 .strip()
             )
 
-            room = td[7].find_all("p")[1].get_text(strip=True)
+            room = td[8].find_all("div")[1].get_text(strip=True)
 
             faculty = (
-                td[8]
-                .find_all("p")[0]
+                td[9]
+                .find_all("div")[0]
                 .get_text(strip=True)
                 .replace("-", "")
                 .strip()
